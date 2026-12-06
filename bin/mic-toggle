@@ -1,6 +1,21 @@
 #!/bin/bash
 
-pactl set-source-mute @DEFAULT_SOURCE@ toggle
+# Force every source to the same mute state. Toggling each source on its own
+# can leave a mix of live and muted inputs.
+sources_json=$(LC_ALL=C pactl --format=json list sources)
+any_live=$(jq -r '[.[] | .mute] | any(. == false)' <<<"$sources_json")
+
+if [[ "$any_live" == "true" ]]; then
+	target=1
+else
+	target=0
+fi
+
+while IFS= read -r name; do
+	[[ -z "$name" ]] && continue
+	pactl set-source-mute "$name" "$target" || true
+done < <(jq -r '.[].name' <<<"$sources_json")
+
 sleep 0.1
 awesome-client 'update_mic_icon()'
 notify-send \

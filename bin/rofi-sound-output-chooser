@@ -88,22 +88,78 @@ pactl_parse_node_blocks() {
 	'
 }
 
-# Match rofi line label to node.name
+trim() {
+	local s="$1"
+	s="${s#"${s%%[![:space:]]*}"}"
+	s="${s%"${s##*[![:space:]]}"}"
+	printf '%s' "$s"
+}
+
+# Collapse whitespace so a description like "XtremPro X1 USB DAC " still matches
+# the menu label after rofi/xargs have squeezed the extra space.
+normalize_label() {
+	local s
+	s=$(trim "$1")
+	printf '%s' "$s" | tr -s '[:space:]' ' '
+}
+
+# Drop the "output:" / "input:" prefix and the "*" default marker.
+strip_menu_label() {
+	local raw="$1"
+	local desc
+	if [[ $raw == output:* ]]; then
+		desc="${raw#output:}"
+	elif [[ $raw == input:* ]]; then
+		desc="${raw#input:}"
+	else
+		desc="$raw"
+	fi
+	desc=$(trim "$desc")
+	if [[ $desc == \** ]]; then
+		desc="${desc#\*}"
+		desc=$(trim "$desc")
+	fi
+	printf '%s' "$desc"
+}
+
+# Row text stays human-readable. The node name rides in rofi's info field so
+# selection does not depend on matching Description (which may have trailing
+# spaces, or a nick glued on).
+emit_entry() {
+	local prefix="$1" marked="$2" display="$3" kind="$4" node="$5"
+	local label
+	if [[ "$marked" == "1" ]]; then
+		label="${prefix}: * ${display}"
+	else
+		label="${prefix}:   ${display}"
+	fi
+	printf '%s' "$label"
+	printf '\0info\x1f%s\t%s\n' "$kind" "$node"
+}
+
+# Match rofi line label to node.name. default_device is kept even when its
+# ports would otherwise be filtered out of the list.
 resolve_node_name_from_label() {
 	local list_kind="$1"
 	local label="$2"
-	local node desc nick display
+	local default_device="${3:-}"
+	local want node desc nick display
+	want=$(normalize_label "$label")
 	while IFS=$'\t' read -r node desc nick; do
 		[[ -z "$node" ]] && continue
+		desc=$(trim "$desc")
+		nick=$(trim "$nick")
 		display="$desc"
 		if [[ -n "$nick" ]]; then
 			display="${desc} (${nick})"
 		fi
-		if [[ "$label" == "$display" ]] || [[ "$label" == "$desc" ]]; then
+		display=$(normalize_label "$display")
+		desc=$(normalize_label "$desc")
+		if [[ "$want" == "$display" || "$want" == "$desc" ]]; then
 			printf '%s' "$node"
 			return 0
 		fi
-	done < <(pactl_parse_node_blocks "$list_kind")
+	done < <(pactl_parse_node_blocks "$list_kind" "$default_device")
 	return 1
 }
 
@@ -127,41 +183,47 @@ then
         exit 1
     fi
 
-    is_output=true
+    device=""
+    sink_or_source=""
     device_description=""
-    if [[ $raw_selection == output:* ]]
-    then
-        device_description=$(echo $raw_selection|cut -d: -f2|xargs)
-    elif [[ $raw_selection == input:* ]]
-    then
-        is_output=false
-        device_description=$(echo $raw_selection|cut -d: -f2|xargs)
+    # rofi puts the node name in ROFI_INFO (see emit_entry). Fall back to
+    # matching the visible label when the script is invoked by hand.
+    if [[ -n "${ROFI_INFO:-}" && "${ROFI_INFO}" == *$'\t'* ]]; then
+        sink_or_source="${ROFI_INFO%%$'\t'*}"
+        device="${ROFI_INFO#*$'\t'}"
+        device_description=$(strip_menu_label "$raw_selection")
+    elif [[ $raw_selection == output:* || $raw_selection == input:* ]]; then
+        if [[ $raw_selection == output:* ]]; then
+            sink_or_source="sink"
+        else
+            sink_or_source="source"
+        fi
+        device_description=$(strip_menu_label "$raw_selection")
+        list_kind="sinks"
+        [[ "$sink_or_source" == "source" ]] && list_kind="sources"
+        default_id=$(pactl get-default-${sink_or_source} | xargs)
+        device="$(resolve_node_name_from_label "$list_kind" "$device_description" "$default_id")"
+        if [[ -z "$device" ]]; then
+            device=$(pactl list "${sink_or_source}s" | grep -C2 -F "Description: $device_description" | grep -ie '^[[:space:]]*Name:' | head -1 | cut -d: -f2- | xargs)
+        fi
     else
         $SEND -t 2000 -r 2 -u critical "Device not found: $raw_selection"
         exit 1
     fi
 
-    # if it's the default device, remove that marker
-    if [[ $device_description == *"* "* ]]
-    then
-        device_description=$(echo $device_description|cut -d" " -f2-)
-    fi
-
-    sink_or_source="sink"
     input_or_output="output"
-    if [ "$is_output" = false ]
-    then
-        sink_or_source="source"
+    if [[ "$sink_or_source" == "source" ]]; then
         input_or_output="input"
+    elif [[ "$sink_or_source" != "sink" ]]; then
+        $SEND -t 2000 -r 2 -u critical "Device not found: $raw_selection"
+        exit 1
     fi
 
-    # Map chosen line (nick + Description or Description alone) back to node.name
-    list_kind="sinks"
-    [[ "$sink_or_source" == "source" ]] && list_kind="sources"
-    device="$(resolve_node_name_from_label "$list_kind" "$device_description")"
     if [[ -z "$device" ]]; then
-        device=$(pactl list "${sink_or_source}s" | grep -C2 -F "Description: $device_description" | grep -ie '^[[:space:]]*Name:' | head -1 | cut -d: -f2- | xargs)
+        $SEND -t 2000 -r 2 -u critical "Error with $input_or_output \"$device_description\"" "Could not resolve a device name"
+        exit 1
     fi
+
     # Try to set the default to the device chosen
     if pactl set-default-${sink_or_source} "$device"
     then
@@ -176,14 +238,16 @@ else
     default_device_id=$(pactl get-default-sink|xargs)
     while IFS=$'\t' read -r node_name desc nick; do
         [[ -z "$node_name" ]] && continue
+        desc=$(trim "$desc")
+        nick=$(trim "$nick")
         display="$desc"
         if [[ -n "$nick" ]]; then
             display="${desc} (${nick})"
         fi
         if [[ "$node_name" == "$default_device_id" ]]; then
-            echo "output: * ${display}"
+            emit_entry output 1 "$display" sink "$node_name"
         else
-            echo "output:   ${display}"
+            emit_entry output 0 "$display" sink "$node_name"
         fi
     done < <(pactl_parse_node_blocks sinks "$default_device_id")
 
@@ -193,15 +257,17 @@ else
     default_device_id=$(pactl get-default-source|xargs)
     while IFS=$'\t' read -r node_name desc nick; do
         [[ -z "$node_name" ]] && continue
+        desc=$(trim "$desc")
         [[ "$desc" == Monitor* ]] && continue
+        nick=$(trim "$nick")
         display="$desc"
         if [[ -n "$nick" ]]; then
             display="${desc} (${nick})"
         fi
         if [[ "$node_name" == "$default_device_id" ]]; then
-            echo "input: * ${display}"
+            emit_entry input 1 "$display" source "$node_name"
         else
-            echo "input:   ${display}"
+            emit_entry input 0 "$display" source "$node_name"
         fi
     done < <(pactl_parse_node_blocks sources "$default_device_id")
 fi

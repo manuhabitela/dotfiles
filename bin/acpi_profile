@@ -19,13 +19,13 @@ else
 	fi
 fi
 
-if [[ "$current_mode" == *"balanced/BAT"* ]]; then
+if [[ "$current_mode" == *"balanced/BAT"* || "$current_mode" == *"balanced/BAL"* ]]; then
 	current_mode="bat"
 	next_mode="ac"
 	next_command="ac"
 fi
 
-if [[ "$current_mode" == *"performance/AC"* ]]; then
+if [[ "$current_mode" == *"performance/AC"* || "$current_mode" == *"performance/PRF"* ]]; then
 	current_mode="ac"
 	next_mode="auto"
 	next_command="start"
